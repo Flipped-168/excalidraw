@@ -324,6 +324,7 @@ import {
 } from "../viewport";
 import { ElementCanvasButtons } from "../components/ElementCanvasButtons";
 import { LaserTrails } from "../laserTrails";
+import { RemoteCursors } from "../remoteCursors";
 import { withBatchedUpdates, withBatchedUpdatesThrottled } from "../reactUtils";
 import { isOverScrollBars } from "../scene/scrollbars";
 import { LassoTrail } from "../lasso";
@@ -432,6 +433,8 @@ import type {
   SidebarTabName,
   KeyboardModifiersObject,
   CollaboratorPointer,
+  CollaboratorPointerUpdate,
+  SocketId,
   ToolType,
   OnUserFollowedPayload,
   UnsubscribeCallback,
@@ -633,6 +636,9 @@ class App extends React.Component<AppProps, AppState> {
 
   drawShape = new AppDrawShape(this);
   laserTrails = new LaserTrails(this);
+  remoteCursors = new RemoteCursors((socketId, points) =>
+    this.laserTrails.addCollabPoints(socketId, points),
+  );
   eraserTrail = new EraserTrail(this);
   lassoTrail = new LassoTrail(this);
   cursorHints = new CursorHints(this);
@@ -724,6 +730,7 @@ class App extends React.Component<AppProps, AppState> {
       setActiveTool: this.setActiveTool,
       setCursor: this.cursor.set,
       resetCursor: this.cursor.reset,
+      updateCollaboratorPointer: this.updateCollaboratorPointer,
       getEditorInterface: () => this.editorInterface,
       updateFrameRendering: this.updateFrameRendering,
       toggleSidebar: this.toggleSidebar,
@@ -3883,6 +3890,7 @@ class App extends React.Component<AppProps, AppState> {
     this.removeEventListeners();
     this.library.destroy();
     this.laserTrails.stop();
+    this.remoteCursors.destroy();
     this.drawShape.stop();
     this.toolDrag.cancel();
     this.eraserTrail.stop();
@@ -4885,7 +4893,12 @@ class App extends React.Component<AppProps, AppState> {
        */
       captureUpdate?: SceneData["captureUpdate"];
     }) => {
-      const { elements, appState, collaborators, captureUpdate } = sceneData;
+      const { elements, appState, captureUpdate } = sceneData;
+      // collaborators are part of the app state, and some hosts pass them
+      // as such
+      const collaborators =
+        sceneData.collaborators ??
+        (appState as Partial<AppState> | null | undefined)?.collaborators;
 
       if (captureUpdate) {
         const nextElements = elements ? elements : undefined;
@@ -4917,11 +4930,25 @@ class App extends React.Component<AppProps, AppState> {
       );
 
       if (collaborators) {
-        this.laserTrails.updateCollabTrails(collaborators);
+        this.remoteCursors.syncCollaborators(collaborators);
+        this.laserTrails.syncCollaborators(collaborators);
         this.setState({ collaborators });
       }
     },
   );
+
+  /**
+   * see {@link ExcalidrawImperativeAPI.updateCollaboratorPointer} for details
+   */
+  public updateCollaboratorPointer = (
+    socketId: SocketId,
+    update: CollaboratorPointerUpdate,
+  ) => {
+    if (this.unmounted) {
+      return;
+    }
+    this.remoteCursors.update(socketId, update);
+  };
 
   /**
    * see {@link ExcalidrawImperativeAPI.setElementRenderOverrides} for details
@@ -5939,20 +5966,31 @@ class App extends React.Component<AppProps, AppState> {
       }
       const elementWithHighestZIndex =
         allHitElements[allHitElements.length - 1];
+      const elementsMap = this.scene.getNonDeletedElementsMap();
+      const point = pointFrom<GlobalPoint>(x, y);
+      // when overlapping, we would like to be more precise
+      // this also avoids the need to update past tests
+      const threshold =
+        this.getElementHitThreshold(elementWithHighestZIndex) / 2;
 
       // If we're hitting element with highest z-index only on its bounding box
       // while also hitting other element figure, the latter should be considered.
-      return hitElementItself({
-        point: pointFrom(x, y),
-        element: elementWithHighestZIndex,
-        // when overlapping, we would like to be more precise
-        // this also avoids the need to update past tests
-        threshold: this.getElementHitThreshold(elementWithHighestZIndex) / 2,
-        elementsMap: this.scene.getNonDeletedElementsMap(),
-        frameNameBound: isFrameLikeElement(elementWithHighestZIndex)
-          ? this.frameNameBoundsCache.get(elementWithHighestZIndex)
-          : null,
-      })
+      // Bound text (e.g. an arrow label) counts as hitting the element itself.
+      return hitElementBoundText(
+        point,
+        elementWithHighestZIndex,
+        elementsMap,
+        threshold,
+      ) ||
+        hitElementItself({
+          point,
+          element: elementWithHighestZIndex,
+          threshold,
+          elementsMap,
+          frameNameBound: isFrameLikeElement(elementWithHighestZIndex)
+            ? this.frameNameBoundsCache.get(elementWithHighestZIndex)
+            : null,
+        })
         ? elementWithHighestZIndex
         : allHitElements[allHitElements.length - 2];
     }
@@ -6086,6 +6124,7 @@ class App extends React.Component<AppProps, AppState> {
       pointFrom(x, y),
       element,
       this.scene.getNonDeletedElementsMap(),
+      this.getElementHitThreshold(element),
     );
     if (hitBoundTextOfElement) {
       return true;
